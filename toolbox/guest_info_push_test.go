@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -364,5 +365,240 @@ func TestGuestRPCPing(t *testing.T) {
 	p, err = ReadGuestRPCPacket(&buf)
 	if err != nil || p.Type != GuestRPCPacketData || string(p.Payload) != "ping" || !p.FastClose {
 		t.Errorf("data read as %+v, %v", p, err)
+	}
+}
+
+// fakeGuestNIC replaces the guest's NICs with eth0, whose addresses are
+// addrs(n) on the n-th query. It returns the number of queries so far.
+func fakeGuestNIC(t *testing.T, addrs func(n int32) []net.Addr) *atomic.Int32 {
+	t.Helper()
+	var queries atomic.Int32
+	savedIfs, savedAddrs := netInterfaces, ifaceAddrs
+	netInterfaces = func() ([]net.Interface, error) {
+		mac := net.HardwareAddr{0x00, 0x50, 0x56, 0x00, 0x00, 0x01}
+		return []net.Interface{{Name: "eth0", Flags: net.FlagUp, HardwareAddr: mac}}, nil
+	}
+	ifaceAddrs = func(net.Interface) ([]net.Addr, error) {
+		return addrs(queries.Add(1)), nil
+	}
+	t.Cleanup(func() { netInterfaces, ifaceAddrs = savedIfs, savedAddrs })
+	return &queries
+}
+
+// nicReportAddrs returns the addresses carried by each NIC report in reqs,
+// in order, with the requests that are not NIC reports skipped.
+func nicReportAddrs(t *testing.T, reqs [][]byte) [][]string {
+	t.Helper()
+	prefix := string(GuestInfoCommand(GuestInfoIPAddressV2, nil))
+	var reports [][]string
+	for _, r := range reqs {
+		payload, ok := bytes.CutPrefix(r, []byte(prefix))
+		if !ok {
+			continue
+		}
+		var info GuestNicInfo
+		if err := DecodeXDR(payload, &info); err != nil {
+			t.Fatal(err)
+		}
+		var addrs []string
+		for _, nic := range info.V3.Nics {
+			for _, e := range nic.IPs {
+				addrs = append(addrs, e.Address.IP().String())
+			}
+		}
+		reports = append(reports, addrs)
+	}
+	return reports
+}
+
+func TestServiceGuestInfoRetriesUntilIPv4(t *testing.T) {
+	setHostname(t, "guest")
+	linkLocal := &net.IPNet{IP: net.ParseIP("fe80::250:56ff:fe00:1"), Mask: net.CIDRMask(64, 128)}
+	dhcp := &net.IPNet{IP: net.ParseIP("10.0.2.101"), Mask: net.CIDRMask(24, 32)}
+
+	// As at boot, eth0 has only its IPv6 link-local address for the first
+	// gather, and its IPv4 address appears after that.
+	queries := fakeGuestNIC(t, func(n int32) []net.Addr {
+		if n == 1 {
+			return []net.Addr{linkLocal}
+		}
+		return []net.Addr{linkLocal, dhcp}
+	})
+	out := &recordingChannelOut{reply: rpciOK, sent: make(chan struct{}, 16)}
+	s := NewService(new(mockChannelIn), out)
+	// The interval is long enough that only the retry can send the IPv4 report.
+	s.GuestInfoInterval = time.Hour
+	s.GuestInfoRetryInterval = 10 * time.Millisecond
+	s.GuestInfoRetryWindow = time.Minute
+
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var reqs [][]byte
+	timeout := time.After(5 * time.Second)
+	for !slices.ContainsFunc(nicReportAddrs(t, reqs), func(a []string) bool { return slices.Contains(a, "10.0.2.101") }) {
+		select {
+		case <-out.sent:
+			reqs = append(reqs, out.take()...)
+		case <-timeout:
+			t.Fatalf("no NIC report with an IPv4 address sent; requests %q", reqs)
+		}
+	}
+
+	// Once the VMX has accepted the IPv4 report, gathering stops.
+	settle(t, queries, 20*s.GuestInfoRetryInterval)
+
+	s.Stop()
+	s.Wait()
+	reqs = append(reqs, out.take()...)
+
+	reports := nicReportAddrs(t, reqs)
+	if want := [][]string{{"fe80::250:56ff:fe00:1"}, {"fe80::250:56ff:fe00:1", "10.0.2.101"}}; !reflect.DeepEqual(reports, want) {
+		t.Errorf("NIC reports %v, want %v", reports, want)
+	}
+}
+
+func TestServiceGuestInfoRetryWindow(t *testing.T) {
+	setHostname(t, "guest")
+	linkLocal := &net.IPNet{IP: net.ParseIP("fe80::250:56ff:fe00:1"), Mask: net.CIDRMask(64, 128)}
+	queries := fakeGuestNIC(t, func(int32) []net.Addr { return []net.Addr{linkLocal} })
+
+	out := &recordingChannelOut{reply: rpciOK}
+	s := NewService(new(mockChannelIn), out)
+	s.GuestInfoInterval = time.Hour
+	s.GuestInfoRetryInterval = 5 * time.Millisecond
+	s.GuestInfoRetryWindow = 50 * time.Millisecond
+
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now()
+	// Without an IPv4 address the retry gathers until its window passes.
+	waitFor(t, "retry gathers", func() bool { return queries.Load() >= 2 })
+	assertGathersStopped(t, queries, since, s.GuestInfoRetryWindow)
+	s.Stop()
+	s.Wait()
+}
+
+// assertGathersStopped waits until three and then four times d have passed
+// since since, and fails if a gather happens in between. Sampling only after
+// the window has passed is what shows a retry that failed to stop: such a
+// retry keeps gathering every interval, so the count moves in that span.
+func assertGathersStopped(t *testing.T, queries *atomic.Int32, since time.Time, d time.Duration) {
+	t.Helper()
+	waitFor(t, "the window to pass", func() bool { return time.Since(since) > 3*d })
+	before := queries.Load()
+	waitFor(t, "a further window to pass", func() bool { return time.Since(since) > 4*d })
+	if n := queries.Load(); n != before {
+		t.Errorf("gathers continued after the window: %d queries, then %d", before, n)
+	}
+}
+
+// TestServiceGuestInfoRetryDisabled checks that the retry needs both fields
+// set: with the default zero values, or with only one of them, guest info is
+// gathered once at start and not again until the interval.
+func TestServiceGuestInfoRetryDisabled(t *testing.T) {
+	setHostname(t, "guest")
+	linkLocal := &net.IPNet{IP: net.ParseIP("fe80::250:56ff:fe00:1"), Mask: net.CIDRMask(64, 128)}
+
+	for _, tc := range []struct {
+		name             string
+		interval, window time.Duration
+	}{
+		{name: "zero"},
+		{name: "interval only", interval: 5 * time.Millisecond},
+		{name: "window only", window: 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := fakeGuestNIC(t, func(int32) []net.Addr { return []net.Addr{linkLocal} })
+
+			out := &recordingChannelOut{reply: rpciOK}
+			s := NewService(new(mockChannelIn), out)
+			s.GuestInfoInterval = time.Hour
+			s.GuestInfoRetryInterval = tc.interval
+			s.GuestInfoRetryWindow = tc.window
+
+			if err := s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			since := time.Now()
+			waitFor(t, "initial gather", func() bool { return queries.Load() >= 1 })
+			// 50 ms is the window of the window-only case, so the other cases wait as long.
+			assertGathersStopped(t, queries, since, 50*time.Millisecond)
+			if n := queries.Load(); n != 1 {
+				t.Errorf("%d gathers, want only the initial one", n)
+			}
+			s.Stop()
+			s.Wait()
+		})
+	}
+}
+
+// waitFor polls cond until it holds, and fails the test if it does not hold
+// within 5 seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// settle returns the gather count once it has not changed for quiet. It
+// fails the test if the count keeps changing for 5 seconds.
+func settle(t *testing.T, queries *atomic.Int32, quiet time.Duration) int32 {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	last, since := queries.Load(), time.Now()
+	for time.Since(since) < quiet {
+		if time.Now().After(deadline) {
+			t.Fatalf("gathers still running after 5s: %d so far", queries.Load())
+		}
+		time.Sleep(time.Millisecond)
+		if n := queries.Load(); n != last {
+			last, since = n, time.Now()
+		}
+	}
+	return last
+}
+
+// TestUpdateGuestInfoDedup checks that a value the VMX rejects is not recorded
+// as sent, so the next gather resends it, and that a reset forgets the
+// accepted values.
+func TestUpdateGuestInfoDedup(t *testing.T) {
+	out := &recordingChannelOut{reply: []byte("0 Invalid nicinfo")}
+	s := NewService(new(mockChannelIn), out)
+	s.out = &ChannelOut{out} // no trace
+
+	value := []byte("nicinfo")
+	if s.updateGuestInfo(GuestInfoIPAddressV2, value) {
+		t.Fatal("rejected value reported as accepted")
+	}
+
+	out.reply = rpciOK
+	if !s.updateGuestInfo(GuestInfoIPAddressV2, value) {
+		t.Fatal("accepted value reported as rejected")
+	}
+	if n := len(out.take()); n != 2 {
+		t.Fatalf("sent %d requests, want 2: the rejected value must be resent", n)
+	}
+
+	if !s.updateGuestInfo(GuestInfoIPAddressV2, value) {
+		t.Fatal("unchanged accepted value reported as rejected")
+	}
+	if n := len(out.take()); n != 0 {
+		t.Errorf("sent %d requests for an unchanged value, want 0", n)
+	}
+
+	s.guestInfo = nil // as a reset does
+	if !s.updateGuestInfo(GuestInfoIPAddressV2, value) {
+		t.Fatal("value after reset reported as rejected")
+	}
+	if n := len(out.take()); n != 1 {
+		t.Errorf("sent %d requests after reset, want 1", n)
 	}
 }
