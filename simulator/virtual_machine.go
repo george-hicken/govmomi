@@ -44,6 +44,9 @@ type VirtualMachine struct {
 	svm *simVM
 	uid uuid.UUID
 	imc *types.CustomizationSpec
+
+	// diskNoted records the devices whose disks were logged as not presented to the guest.
+	diskNoted map[int32]bool
 }
 
 func asVirtualMachineMO(obj mo.Reference) (*mo.VirtualMachine, bool) {
@@ -1811,6 +1814,8 @@ func (vm *VirtualMachine) configureDevice(
 				}
 			}
 		}
+	case *types.ParaVirtualSCSIController:
+		placePVSCSI(devices, x)
 	case *types.VirtualDisk:
 		if oldDevice == nil {
 			// NOTE: either of capacityInBytes and capacityInKB may not be specified
@@ -2578,6 +2583,13 @@ func (vm *VirtualMachine) configureDevices(ctx *Context, spec *types.VirtualMach
 	err = vm.updateDiskLayouts(ctx)
 	if err != nil {
 		return err
+	}
+
+	if vm.svm.livePresent() {
+		if err := vm.svm.presentDisks(ctx); err != nil {
+			log.Printf("%s disks: %s", vm.Name, err)
+			return newInvalidStateFault("%s: %s", vm.Name, err)
+		}
 	}
 
 	// Do this after device config, as some may apply to the devices themselves (e.g. ethernet -> guest.net)
