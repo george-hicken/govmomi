@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -55,4 +56,70 @@ func TestNetnsResponseKeepsErrorKind(t *testing.T) {
 
 	require.NoError(t, netnsResponse{}.err("dial", "10.0.2.99:6443"))
 	require.EqualError(t, netnsResponse{Error: "unknown op x"}.err("x", ""), "unknown op x")
+}
+
+// blackholedAddr returns a loopback address whose connects hang: its listener has a backlog of 0 and
+// the returned connections fill it, so further SYNs are dropped until the dialer's timeout.
+func blackholedAddr(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
+	require.NoError(t, syscall.Listen(fd, 0))
+	sa, err := syscall.Getsockname(fd)
+	require.NoError(t, err)
+	addr := (&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sa.(*syscall.SockaddrInet4).Port}).String()
+
+	for range 8 {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}
+	return addr
+}
+
+// TestNetnsHelperServesConcurrently pins that a dial blocked on an unresponsive address does not hold up
+// other requests, and that a shutdown request still ends the helper while one is outstanding.
+func TestNetnsHelperServesConcurrently(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "helper.sock")
+	done := make(chan error, 1)
+	go func() { done <- ServeNetnsHelper(sock, 0) }()
+	require.Eventually(t, func() bool { _, err := os.Stat(sock); return err == nil }, 5*time.Second, 10*time.Millisecond)
+	h := &netnsHelper{socket: sock}
+
+	live, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = live.Close() })
+
+	dead := blackholedAddr(t)
+	blocked := make(chan error, 1)
+	go func() {
+		c, err := h.Dial(dead)
+		if err == nil {
+			_ = c.Close()
+		}
+		blocked <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	start := time.Now()
+	c, err := h.Dial(live.Addr().String())
+	require.NoError(t, err)
+	_ = c.Close()
+	require.Less(t, time.Since(start), time.Second, "a live dial waited behind a blocked one")
+	select {
+	case err := <-blocked:
+		t.Fatalf("the blackholed dial finished early (%v), so the test did not overlap them", err)
+	default:
+	}
+
+	require.NoError(t, h.shutdown())
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the helper did not stop after a shutdown request")
+	}
 }

@@ -127,13 +127,18 @@ func ServeNetnsHelper(socket string, owner int) error {
 			}
 			return err
 		}
-		if shutdown := serveNetnsRequest(c); shutdown {
-			return nil
-		}
+		// Each request runs on its own goroutine: a dial that blocks for the connect timeout must not
+		// stall the others. A shutdown request closes the listener, which ends this loop.
+		go func() {
+			if serveNetnsRequest(c) {
+				_ = l.Close()
+			}
+		}()
 	}
 }
 
-// serveNetnsRequest handles one request and reports whether it was a shutdown.
+// serveNetnsRequest handles one request and reports whether it was a shutdown. It keeps no state beyond
+// its connection, so requests may run concurrently.
 func serveNetnsRequest(c *net.UnixConn) (shutdown bool) {
 	defer func() { _ = c.Close() }()
 
