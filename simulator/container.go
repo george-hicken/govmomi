@@ -525,6 +525,8 @@ func create(ctx *Context, name string, id string, image string, args []string, o
 		run = append(run, "--cap-add", c)
 	}
 
+	run = append(run, pidsCreateArgs()...)
+
 	if opts.Sysctl {
 		run = append(run, sysctlCreateArgs()...)
 	}

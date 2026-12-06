@@ -66,7 +66,7 @@ func TestContainerCreateStructuredOptions(t *testing.T) {
 			for i := range raw {
 				got[i] = string(raw[i])
 			}
-			want := []string{"create", "--name", c.name, "--label", labelRun + "=" + ctx.Map.runID(), "--label", fmt.Sprintf("%s=%d", labelPID, os.Getpid()), "--cap-add", "NET_RAW", "--cgroupns=host", "--network", "none", "-v", mount, "-p", "127.0.0.1:12345:80/tcp"}
+			want := []string{"create", "--name", c.name, "--label", labelRun + "=" + ctx.Map.runID(), "--label", fmt.Sprintf("%s=%d", labelPID, os.Getpid()), "--cap-add", "NET_RAW", "--pids-limit=-1", "--cgroupns=host", "--network", "none", "-v", mount, "-p", "127.0.0.1:12345:80/tcp"}
 			for _, value := range env {
 				want = append(want, "--env", value)
 			}
