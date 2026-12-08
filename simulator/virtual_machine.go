@@ -915,7 +915,9 @@ func (vm *VirtualMachine) configure(ctx *Context, spec *types.VirtualMachineConf
 		}
 	}
 
-	if spec.VAppConfig != nil {
+	if isTrue(spec.VAppConfigRemoved) {
+		vm.Config.VAppConfig = nil
+	} else if spec.VAppConfig != nil {
 		if err := vm.updateVAppProperty(spec.VAppConfig.GetVmConfigSpec()); err != nil {
 			return err
 		}

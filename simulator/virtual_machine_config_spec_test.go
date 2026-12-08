@@ -240,3 +240,49 @@ func TestReconfigVmAppliesConfigSpec(t *testing.T) {
 		}
 	})
 }
+
+// TestReconfigVmVAppConfigRemoved checks that VAppConfigRemoved true removes
+// the vApp configuration and false leaves it.
+func TestReconfigVmVAppConfigRemoved(t *testing.T) {
+	Test(func(ctx context.Context, c *vim25.Client) {
+		vm, err := find.NewFinder(c).VirtualMachine(ctx, "DC0_H0_VM0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reconfigure := func(spec types.VirtualMachineConfigSpec) types.BaseVmConfigInfo {
+			t.Helper()
+			task, err := vm.Reconfigure(ctx, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := task.Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var mvm mo.VirtualMachine
+			if err := vm.Properties(ctx, vm.Reference(), []string{"config.vAppConfig"}, &mvm); err != nil {
+				t.Fatal(err)
+			}
+			if mvm.Config == nil {
+				return nil
+			}
+			return mvm.Config.VAppConfig
+		}
+
+		add := types.VirtualMachineConfigSpec{VAppConfig: &types.VmConfigSpec{
+			Property: []types.VAppPropertySpec{{
+				ArrayUpdateSpec: types.ArrayUpdateSpec{Operation: types.ArrayUpdateOperationAdd},
+				Info:            &types.VAppPropertyInfo{Key: 1, Id: "user-data", Value: "x"},
+			}},
+		}}
+		if got := reconfigure(add); got == nil || len(got.GetVmConfigInfo().Property) != 1 {
+			t.Fatalf("after add: vAppConfig = %#v", got)
+		}
+		if got := reconfigure(types.VirtualMachineConfigSpec{VAppConfigRemoved: types.NewBool(false)}); got == nil {
+			t.Fatal("VAppConfigRemoved false removed the vApp configuration")
+		}
+		if got := reconfigure(types.VirtualMachineConfigSpec{VAppConfigRemoved: types.NewBool(true)}); got != nil {
+			t.Fatalf("VAppConfigRemoved true left vAppConfig = %#v", got)
+		}
+	})
+}
