@@ -394,6 +394,14 @@ func (vm *VirtualMachine) apply(spec *types.VirtualMachineConfigSpec) {
 		vm.Summary.Config.ManagedBy = spec.ManagedBy
 	}
 
+	if c := spec.ExtensionCompatibilityConstraint; c != nil {
+		// The set fully replaces the registered set; an empty set clears it.
+		if len(c.Constraint) == 0 {
+			c = nil
+		}
+		vm.Config.ExtensionCompatibilityConstraint = c
+	}
+
 	if spec.BootOptions != nil {
 		vm.Config.BootOptions = spec.BootOptions
 	}
@@ -855,12 +863,31 @@ func validateGuestID(id string) types.BaseMethodFault {
 	return &types.InvalidArgument{InvalidProperty: "configSpec.guestId"}
 }
 
+// validateExtensionCompatibilityConstraint rejects a constraint whose type or
+// kind is not one this release defines, as create and reconfigure do.
+func validateExtensionCompatibilityConstraint(set *types.VirtualMachineExtensionCompatibilityConstraintSet) types.BaseMethodFault {
+	if set == nil {
+		return nil
+	}
+	for _, c := range set.Constraint {
+		if !slices.Contains(types.VirtualMachineExtensionCompatibilityConstraintType("").Strings(), c.ConstraintType) ||
+			!slices.Contains(types.VirtualMachineExtensionCompatibilityConstraintKind("").Strings(), c.ConstraintKind) {
+			return &types.InvalidArgument{InvalidProperty: "configSpec.extensionCompatibilityConstraint"}
+		}
+	}
+	return nil
+}
+
 func (vm *VirtualMachine) configure(ctx *Context, spec *types.VirtualMachineConfigSpec) (result types.BaseMethodFault) {
 	defer func() {
 		if result == nil {
 			vm.updateLastModifiedAndChangeVersion(ctx)
 		}
 	}()
+
+	if err := validateExtensionCompatibilityConstraint(spec.ExtensionCompatibilityConstraint); err != nil {
+		return err
+	}
 
 	vm.apply(spec)
 
@@ -1435,6 +1462,10 @@ func (vm *VirtualMachine) logPrintf(format string, v ...any) {
 }
 
 func (vm *VirtualMachine) create(ctx *Context, spec *types.VirtualMachineConfigSpec, register bool) types.BaseMethodFault {
+	if err := validateExtensionCompatibilityConstraint(spec.ExtensionCompatibilityConstraint); err != nil {
+		return err
+	}
+
 	vm.apply(spec)
 
 	if spec.Version != "" {

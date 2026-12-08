@@ -1,0 +1,242 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
+package simulator
+
+import (
+	"context"
+	"reflect"
+	"testing"
+
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25"
+	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/vim25/types"
+)
+
+func extCompatSet(kinds ...types.VirtualMachineExtensionCompatibilityConstraintType) *types.VirtualMachineExtensionCompatibilityConstraintSet {
+	set := new(types.VirtualMachineExtensionCompatibilityConstraintSet)
+	for _, k := range kinds {
+		set.Constraint = append(set.Constraint, types.VirtualMachineExtensionCompatibilityConstraint{
+			ConstraintName: "test",
+			ConstraintType: string(k),
+			ConstraintKind: string(types.VirtualMachineExtensionCompatibilityConstraintKindINVARIANT),
+		})
+	}
+	return set
+}
+
+func readExtCompat(ctx context.Context, t *testing.T, vm *object.VirtualMachine) *types.VirtualMachineExtensionCompatibilityConstraintSet {
+	t.Helper()
+	var mvm mo.VirtualMachine
+	if err := vm.Properties(ctx, vm.Reference(), []string{"config.extensionCompatibilityConstraint"}, &mvm); err != nil {
+		t.Fatal(err)
+	}
+	if mvm.Config == nil {
+		return nil
+	}
+	return mvm.Config.ExtensionCompatibilityConstraint
+}
+
+// TestExtensionCompatibilityConstraint checks the documented semantics: create
+// persists the set, a reconfigure set fully replaces it, an unset field leaves
+// it alone, an empty set clears it, and an undefined type is rejected.
+func TestExtensionCompatibilityConstraint(t *testing.T) {
+	Test(func(ctx context.Context, c *vim25.Client) {
+		finder := find.NewFinder(c)
+		pool, err := finder.ResourcePool(ctx, "DC0_C0/Resources")
+		if err != nil {
+			t.Fatal(err)
+		}
+		folder, err := finder.DefaultFolder(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		create := extCompatSet(types.VirtualMachineExtensionCompatibilityConstraintTypePOOL)
+		task, err := folder.CreateVM(ctx, types.VirtualMachineConfigSpec{
+			Name:                             "extcompat",
+			Files:                            &types.VirtualMachineFileInfo{VmPathName: "[LocalDS_0]"},
+			ExtensionCompatibilityConstraint: create,
+		}, pool, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := task.WaitForResult(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm := object.NewVirtualMachine(c, info.Result.(types.ManagedObjectReference))
+
+		if got := readExtCompat(ctx, t, vm); !reflect.DeepEqual(got, create) {
+			t.Fatalf("after create: got %#v, want %#v", got, create)
+		}
+
+		replace := extCompatSet(
+			types.VirtualMachineExtensionCompatibilityConstraintTypeFOLDER,
+			types.VirtualMachineExtensionCompatibilityConstraintTypeSERVICE,
+		)
+		undefined := extCompatSet(types.VirtualMachineExtensionCompatibilityConstraintType("ENOENT"))
+
+		tests := []struct {
+			name string
+			spec *types.VirtualMachineExtensionCompatibilityConstraintSet
+			fail bool
+			want *types.VirtualMachineExtensionCompatibilityConstraintSet
+		}{
+			{"replace", replace, false, replace},
+			{"unset keeps", nil, false, replace},
+			{"undefined type rejected", undefined, true, replace},
+			{"empty clears", &types.VirtualMachineExtensionCompatibilityConstraintSet{}, false, nil},
+		}
+
+		for _, test := range tests {
+			task, err := vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{ExtensionCompatibilityConstraint: test.spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = task.Wait(ctx)
+			if test.fail != (err != nil) {
+				t.Errorf("%s: fail=%t, err=%v", test.name, test.fail, err)
+			}
+			if got := readExtCompat(ctx, t, vm); !reflect.DeepEqual(got, test.want) {
+				t.Errorf("%s: got %#v, want %#v", test.name, got, test.want)
+			}
+		}
+	})
+}
+
+// configSpecValue gives the fields of VirtualMachineConfigSpec that need a
+// specific value to be valid or to survive apply unchanged.
+var configSpecValue = map[string]any{
+	"GuestId":                          "otherGuest64",
+	"Version":                          "vmx-21",
+	"Firmware":                         string(types.GuestOsDescriptorFirmwareTypeEfi),
+	"ManagedBy":                        &types.ManagedByInfo{ExtensionKey: "com.example", Type: "test"},
+	"ExtensionCompatibilityConstraint": extCompatSet(types.VirtualMachineExtensionCompatibilityConstraintTypePOOL),
+}
+
+// configSpecExempt lists the fields shared by name and type with
+// VirtualMachineConfigInfo that the read-back check does not cover, and why.
+var configSpecExempt = map[string]string{
+	"DynamicData":   "embedded base type",
+	"ChangeVersion": "set by the server, a ConfigSpec value is a precondition",
+	"CreateDate":    "set by the server at create",
+	"ExtraConfig":   "merged into the existing keys rather than replaced; see applyExtraConfig tests",
+	"FtInfo":        "fault tolerance is not simulated",
+}
+
+// configSpecNotApplied lists the fields the simulator does not yet carry from
+// ConfigSpec to ConfigInfo. A field leaves this list when apply learns it.
+var configSpecNotApplied = map[string]bool{
+	"NpivNodeWorldWideName":        true,
+	"NpivPortWorldWideName":        true,
+	"NpivDesiredNodeWwns":          true,
+	"NpivDesiredPortWwns":          true,
+	"RebootPowerOff":               true,
+	"VcpuConfig":                   true,
+	"NetworkShaper":                true,
+	"SwapPlacement":                true,
+	"VAssertsEnabled":              true,
+	"MaxMksConnections":            true,
+	"VPMCEnabled":                  true,
+	"ScheduledHardwareUpgradeInfo": true,
+	"SgxInfo":                      true,
+	"GuestMonitoringModeInfo":      true,
+	"SevEnabled":                   true,
+	"PmemFailoverEnabled":          true,
+	"VmxStatsCollectionEnabled":    true,
+	"VmOpNotificationToAppEnabled": true,
+	"VmOpNotificationTimeout":      true,
+	"DeviceSwap":                   true,
+	"Pmem":                         true,
+	"DeviceGroups":                 true,
+	"FixedPassthruHotPlugEnabled":  true,
+	"MetroFtEnabled":               true,
+	"MetroFtHostGroup":             true,
+	"TdxEnabled":                   true,
+	"SevSnpEnabled":                true,
+}
+
+// testConfigSpecValue returns a non-zero value of field f for a reconfigure.
+func testConfigSpecValue(t *testing.T, f reflect.StructField) reflect.Value {
+	if v, ok := configSpecValue[f.Name]; ok {
+		return reflect.ValueOf(v)
+	}
+	v := reflect.New(f.Type).Elem()
+	switch f.Type.Kind() {
+	case reflect.String:
+		v.SetString("test")
+	case reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Pointer:
+		v.Set(reflect.New(f.Type.Elem()))
+		if e := v.Elem(); e.Kind() == reflect.Bool {
+			e.SetBool(true)
+		}
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(f.Type, 1, 1))
+		if e := v.Index(0); e.Kind() == reflect.Int64 {
+			e.SetInt(1)
+		}
+	default:
+		t.Fatalf("%s: no test value for %s; add one to configSpecValue", f.Name, f.Type)
+	}
+	return v
+}
+
+// TestReconfigVmAppliesConfigSpec reconfigures each VirtualMachineConfigSpec
+// field that VirtualMachineConfigInfo shares by name and type, and reads it
+// back. A field the simulator drops fails here, so a ConfigSpec field added to
+// vim25/types must be applied, or listed with a reason.
+func TestReconfigVmAppliesConfigSpec(t *testing.T) {
+	Test(func(ctx context.Context, c *vim25.Client) {
+		finder := find.NewFinder(c)
+		vm, err := finder.VirtualMachine(ctx, "DC0_H0_VM0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		spec := reflect.TypeOf(types.VirtualMachineConfigSpec{})
+		info := reflect.TypeOf(types.VirtualMachineConfigInfo{})
+		for i := range spec.NumField() {
+			f := spec.Field(i)
+			if g, ok := info.FieldByName(f.Name); !ok || g.Type != f.Type {
+				continue
+			}
+			if _, ok := configSpecExempt[f.Name]; ok {
+				continue
+			}
+
+			t.Run(f.Name, func(t *testing.T) {
+				want := testConfigSpecValue(t, f)
+				var cs types.VirtualMachineConfigSpec
+				reflect.ValueOf(&cs).Elem().FieldByIndex(f.Index).Set(want)
+
+				task, err := vm.Reconfigure(ctx, cs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := task.Wait(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				var mvm mo.VirtualMachine
+				if err := vm.Properties(ctx, vm.Reference(), []string{"config"}, &mvm); err != nil {
+					t.Fatal(err)
+				}
+				got := reflect.ValueOf(mvm.Config).Elem().FieldByName(f.Name)
+				applied := reflect.DeepEqual(got.Interface(), want.Interface())
+
+				switch {
+				case configSpecNotApplied[f.Name] && applied:
+					t.Errorf("%s is applied now; remove it from configSpecNotApplied", f.Name)
+				case !configSpecNotApplied[f.Name] && !applied:
+					t.Errorf("config.%s = %#v after reconfigure with %#v", f.Name, got.Interface(), want.Interface())
+				}
+			})
+		}
+	})
+}
