@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/vmware/govmomi/vim25/types"
@@ -20,7 +21,8 @@ import (
 // configSpecAppliedBy names the function that applies a field needing the
 // request context or able to fail, and configSpecIgnored gives why a field is
 // not applied. As in vSphere, an unset field (nil, empty or zero) leaves the
-// configuration unchanged.
+// configuration unchanged. CreateVM and ReconfigVM fault a spec that sets any
+// other field (checkConfigSpec).
 
 // configSpecHandler applies one set ConfigSpec field.
 type configSpecHandler struct {
@@ -118,6 +120,35 @@ var configSpecIgnored = map[string]string{
 	"VmPlacementPolicies":              "placement policies steer DRS placement, which the simulator does not run",
 }
 
+// checkConfigSpec faults a spec that sets a field the simulator neither applies
+// nor declares ignored, naming the field, so no setting is dropped silently.
+// ignored is the registry's table if it has one, else configSpecIgnored.
+func checkConfigSpec(ctx *Context, spec *types.VirtualMachineConfigSpec) types.BaseMethodFault {
+	ignored := configSpecIgnored
+	if ctx.Map.configSpecIgnored != nil {
+		ignored = ctx.Map.configSpecIgnored
+	}
+
+	v := reflect.ValueOf(spec).Elem()
+	for i := range v.NumField() {
+		f := v.Type().Field(i)
+		if f.Anonymous || !isSet(v.Field(i)) || configSpecApplied[f.Name] {
+			continue
+		}
+		if _, ok := ignored[f.Name]; ok {
+			continue
+		}
+		prop := "configSpec." + strings.Split(f.Tag.Get("xml"), ",")[0]
+		fault := &types.InvalidArgument{InvalidProperty: prop}
+		fault.FaultMessage = []types.LocalizableMessage{{
+			Key:     "com.vmware.vcsim.configSpec.notApplied",
+			Message: fmt.Sprintf("%s is set, but vcsim neither applies it nor declares it ignored", prop),
+		}}
+		return fault
+	}
+	return nil
+}
+
 // configSpecCopy is a ConfigSpec field copied, when set, to the field of the
 // same name and type in ConfigInfo or, if hardware, VirtualHardware.
 type configSpecCopy struct {
@@ -129,6 +160,7 @@ type configSpecCopy struct {
 var (
 	configSpecCopies       = newConfigSpecCopies()
 	configSpecHandlerIndex = newConfigSpecHandlerIndex()
+	configSpecApplied      = newConfigSpecApplied()
 )
 
 // configSpecDeclared reports whether a table above declares the field.
@@ -172,6 +204,23 @@ func newConfigSpecCopies() []configSpecCopy {
 		}
 	}
 	return copies
+}
+
+// newConfigSpecApplied returns the names of the fields the simulator applies:
+// by a copy, a handler or the function configSpecAppliedBy names.
+func newConfigSpecApplied() map[string]bool {
+	spec := reflect.TypeFor[types.VirtualMachineConfigSpec]()
+	applied := map[string]bool{}
+	for _, c := range configSpecCopies {
+		applied[spec.Field(c.src).Name] = true
+	}
+	for _, h := range configSpecHandlers {
+		applied[h.field] = true
+	}
+	for name := range configSpecAppliedBy {
+		applied[name] = true
+	}
+	return applied
 }
 
 func newConfigSpecHandlerIndex() []int {
