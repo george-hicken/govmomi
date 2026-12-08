@@ -1539,6 +1539,10 @@ func (vm *VirtualMachine) create(ctx *Context, spec *types.VirtualMachineConfigS
 		return err
 	}
 
+	if err := vm.updateTagSpec(ctx, spec.TagSpecs); err != nil {
+		return err
+	}
+
 	if register {
 		return nil
 	}
