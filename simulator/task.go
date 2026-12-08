@@ -127,7 +127,7 @@ func (t *Task) Run(ctx *Context) types.ManagedObjectReference {
 			state = types.TaskInfoStateError
 			fault = types.LocalizedMethodFault{
 				Fault:            err,
-				LocalizedMessage: fmt.Sprintf("%T", err),
+				LocalizedMessage: taskFaultMessage(err),
 			}
 		}
 
@@ -261,4 +261,19 @@ func (t *Task) CancelTask(ctx *Context, req *types.CancelTask) soap.HasFault {
 
 	body.Res = new(types.CancelTaskResponse)
 	return body
+}
+
+// taskFaultMessage is a failed task's localized message: the fault's own
+// messages, as vSphere reports them, or else the fault's type.
+func taskFaultMessage(err types.BaseMethodFault) string {
+	var msgs []string
+	for _, m := range err.GetMethodFault().FaultMessage {
+		if m.Message != "" {
+			msgs = append(msgs, m.Message)
+		}
+	}
+	if len(msgs) == 0 {
+		return fmt.Sprintf("%T", err)
+	}
+	return strings.Join(msgs, " ")
 }

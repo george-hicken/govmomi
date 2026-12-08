@@ -61,3 +61,28 @@ func TestNewTask(t *testing.T) {
 		t.Error("empty info.task.type")
 	}
 }
+
+func TestTaskFaultMessage(t *testing.T) {
+	msg := func(m ...string) types.BaseMethodFault {
+		f := new(types.InvalidArgument)
+		for _, s := range m {
+			f.FaultMessage = append(f.FaultMessage, types.LocalizableMessage{Key: "k", Message: s})
+		}
+		return f
+	}
+
+	tests := []struct {
+		fault types.BaseMethodFault
+		want  string
+	}{
+		{msg(), "*types.InvalidArgument"},
+		{msg(""), "*types.InvalidArgument"},
+		{msg("a"), "a"},
+		{msg("a", "", "b"), "a b"},
+	}
+	for _, test := range tests {
+		if got := taskFaultMessage(test.fault); got != test.want {
+			t.Errorf("taskFaultMessage(%#v) = %q, want %q", test.fault, got, test.want)
+		}
+	}
+}
