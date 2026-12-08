@@ -286,3 +286,42 @@ func TestReconfigVmVAppConfigRemoved(t *testing.T) {
 		}
 	})
 }
+
+// TestCreateVmEncryptsWithGivenKey checks that a CreateVM spec that encrypts
+// with a named key stores that key as config.keyId.
+func TestCreateVmEncryptsWithGivenKey(t *testing.T) {
+	Test(func(ctx context.Context, c *vim25.Client) {
+		finder := find.NewFinder(c)
+		pool, err := finder.ResourcePool(ctx, "DC0_C0/Resources")
+		if err != nil {
+			t.Fatal(err)
+		}
+		folder, err := finder.DefaultFolder(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := types.CryptoKeyId{KeyId: "key-1", ProviderId: &types.KeyProviderId{Id: "provider-1"}}
+		task, err := folder.CreateVM(ctx, types.VirtualMachineConfigSpec{
+			Name:   "encrypted",
+			Files:  &types.VirtualMachineFileInfo{VmPathName: "[LocalDS_0]"},
+			Crypto: &types.CryptoSpecEncrypt{CryptoKeyId: want},
+		}, pool, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := task.WaitForResult(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var mvm mo.VirtualMachine
+		vm := object.NewVirtualMachine(c, info.Result.(types.ManagedObjectReference))
+		if err := vm.Properties(ctx, vm.Reference(), []string{"config.keyId"}, &mvm); err != nil {
+			t.Fatal(err)
+		}
+		if got := mvm.Config.KeyId; got == nil || !reflect.DeepEqual(*got, want) {
+			t.Fatalf("config.keyId = %#v, want %#v", got, want)
+		}
+	})
+}

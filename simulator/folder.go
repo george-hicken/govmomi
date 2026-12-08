@@ -490,6 +490,12 @@ func (c *createVM) Run(task *Task) (types.AnyType, types.BaseMethodFault) {
 					},
 				}
 			}
+		} else {
+			key := cryptoSpec.CryptoKeyId
+			if p := key.ProviderId; p != nil {
+				key.ProviderId = &types.KeyProviderId{Id: p.Id}
+			}
+			vm.Config.KeyId = &key
 		}
 	}
 
