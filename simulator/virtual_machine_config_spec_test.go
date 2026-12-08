@@ -118,48 +118,6 @@ var configSpecValue = map[string]any{
 	"ExtensionCompatibilityConstraint": extCompatSet(types.VirtualMachineExtensionCompatibilityConstraintTypePOOL),
 }
 
-// configSpecExempt lists the fields shared by name and type with
-// VirtualMachineConfigInfo that the read-back check does not cover, and why.
-var configSpecExempt = map[string]string{
-	"DynamicData":   "embedded base type",
-	"ChangeVersion": "set by the server, a ConfigSpec value is a precondition",
-	"CreateDate":    "set by the server at create",
-	"ExtraConfig":   "merged into the existing keys rather than replaced; see applyExtraConfig tests",
-	"FtInfo":        "fault tolerance is not simulated",
-}
-
-// configSpecNotApplied lists the fields the simulator does not yet carry from
-// ConfigSpec to ConfigInfo. A field leaves this list when apply learns it.
-var configSpecNotApplied = map[string]bool{
-	"NpivNodeWorldWideName":        true,
-	"NpivPortWorldWideName":        true,
-	"NpivDesiredNodeWwns":          true,
-	"NpivDesiredPortWwns":          true,
-	"RebootPowerOff":               true,
-	"VcpuConfig":                   true,
-	"NetworkShaper":                true,
-	"SwapPlacement":                true,
-	"VAssertsEnabled":              true,
-	"MaxMksConnections":            true,
-	"VPMCEnabled":                  true,
-	"ScheduledHardwareUpgradeInfo": true,
-	"SgxInfo":                      true,
-	"GuestMonitoringModeInfo":      true,
-	"SevEnabled":                   true,
-	"PmemFailoverEnabled":          true,
-	"VmxStatsCollectionEnabled":    true,
-	"VmOpNotificationToAppEnabled": true,
-	"VmOpNotificationTimeout":      true,
-	"DeviceSwap":                   true,
-	"Pmem":                         true,
-	"DeviceGroups":                 true,
-	"FixedPassthruHotPlugEnabled":  true,
-	"MetroFtEnabled":               true,
-	"MetroFtHostGroup":             true,
-	"TdxEnabled":                   true,
-	"SevSnpEnabled":                true,
-}
-
 // testConfigSpecValue returns a non-zero value of field f for a reconfigure.
 func testConfigSpecValue(t *testing.T, f reflect.StructField) reflect.Value {
 	if v, ok := configSpecValue[f.Name]; ok {
@@ -188,9 +146,9 @@ func testConfigSpecValue(t *testing.T, f reflect.StructField) reflect.Value {
 }
 
 // TestReconfigVmAppliesConfigSpec reconfigures each VirtualMachineConfigSpec
-// field that VirtualMachineConfigInfo shares by name and type, and reads it
-// back. A field the simulator drops fails here, so a ConfigSpec field added to
-// vim25/types must be applied, or listed with a reason.
+// field that VirtualMachineConfigInfo or VirtualHardware shares by name and
+// type, and reads it back. A field the simulator drops fails here unless
+// configSpecIgnored or configSpecAppliedBy declares it.
 func TestReconfigVmAppliesConfigSpec(t *testing.T) {
 	Test(func(ctx context.Context, c *vim25.Client) {
 		finder := find.NewFinder(c)
@@ -199,15 +157,30 @@ func TestReconfigVmAppliesConfigSpec(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		spec := reflect.TypeOf(types.VirtualMachineConfigSpec{})
-		info := reflect.TypeOf(types.VirtualMachineConfigInfo{})
+		spec := reflect.TypeFor[types.VirtualMachineConfigSpec]()
+		info := reflect.TypeFor[types.VirtualMachineConfigInfo]()
+		hardware := reflect.TypeFor[types.VirtualHardware]()
 		for i := range spec.NumField() {
 			f := spec.Field(i)
-			if g, ok := info.FieldByName(f.Name); !ok || g.Type != f.Type {
+			if f.Anonymous {
 				continue
 			}
-			if _, ok := configSpecExempt[f.Name]; ok {
+			if _, ok := configSpecIgnored[f.Name]; ok {
 				continue
+			}
+			if _, ok := configSpecAppliedBy[f.Name]; ok {
+				continue
+			}
+			read := func(c *types.VirtualMachineConfigInfo) reflect.Value {
+				return reflect.ValueOf(c).Elem().FieldByName(f.Name)
+			}
+			if g, ok := info.FieldByName(f.Name); !ok || g.Type != f.Type {
+				if g, ok := hardware.FieldByName(f.Name); !ok || g.Type != f.Type {
+					continue
+				}
+				read = func(c *types.VirtualMachineConfigInfo) reflect.Value {
+					return reflect.ValueOf(&c.Hardware).Elem().FieldByName(f.Name)
+				}
 			}
 
 			t.Run(f.Name, func(t *testing.T) {
@@ -227,13 +200,7 @@ func TestReconfigVmAppliesConfigSpec(t *testing.T) {
 				if err := vm.Properties(ctx, vm.Reference(), []string{"config"}, &mvm); err != nil {
 					t.Fatal(err)
 				}
-				got := reflect.ValueOf(mvm.Config).Elem().FieldByName(f.Name)
-				applied := reflect.DeepEqual(got.Interface(), want.Interface())
-
-				switch {
-				case configSpecNotApplied[f.Name] && applied:
-					t.Errorf("%s is applied now; remove it from configSpecNotApplied", f.Name)
-				case !configSpecNotApplied[f.Name] && !applied:
+				if got := read(mvm.Config); !reflect.DeepEqual(got.Interface(), want.Interface()) {
 					t.Errorf("config.%s = %#v after reconfigure with %#v", f.Name, got.Interface(), want.Interface())
 				}
 			})
@@ -322,6 +289,96 @@ func TestCreateVmEncryptsWithGivenKey(t *testing.T) {
 		}
 		if got := mvm.Config.KeyId; got == nil || !reflect.DeepEqual(*got, want) {
 			t.Fatalf("config.keyId = %#v, want %#v", got, want)
+		}
+	})
+}
+
+// TestReconfigVmConfigSpecHandlers reconfigures, in order, each handler field
+// that TestReconfigVmAppliesConfigSpec cannot read back by name, and checks
+// the configuration it leaves.
+func TestReconfigVmConfigSpecHandlers(t *testing.T) {
+	steps := []struct {
+		field string
+		spec  types.VirtualMachineConfigSpec
+		check func(c *types.VirtualMachineConfigInfo) bool
+	}{
+		{"Files", types.VirtualMachineConfigSpec{Files: &types.VirtualMachineFileInfo{LogDirectory: "[LocalDS_0] logs"}},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				return c.Files.LogDirectory == "[LocalDS_0] logs" && c.Files.VmPathName != ""
+			}},
+		{"Flags", types.VirtualMachineConfigSpec{Flags: &types.VirtualMachineFlagInfo{EnableLogging: types.NewBool(true)}},
+			func(c *types.VirtualMachineConfigInfo) bool { return isTrue(c.Flags.EnableLogging) }},
+		{"PowerOpInfo", types.VirtualMachineConfigSpec{PowerOpInfo: &types.VirtualMachineDefaultPowerOpInfo{PowerOffType: "soft"}},
+			func(c *types.VirtualMachineConfigInfo) bool { return c.DefaultPowerOps.PowerOffType == "soft" }},
+		{"NumCPUs", types.VirtualMachineConfigSpec{NumCPUs: 4},
+			func(c *types.VirtualMachineConfigInfo) bool { return c.Hardware.NumCPU == 4 }},
+		{"MemoryMB", types.VirtualMachineConfigSpec{MemoryMB: 64},
+			func(c *types.VirtualMachineConfigInfo) bool { return c.Hardware.MemoryMB == 64 }},
+		{"VirtualNuma", types.VirtualMachineConfigSpec{VirtualNuma: &types.VirtualMachineVirtualNuma{
+			CoresPerNumaNode: types.NewInt32(2), ExposeVnumaOnCpuHotadd: types.NewBool(true)}},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				n := c.NumaInfo
+				return n != nil && n.CoresPerNumaNode != nil && *n.CoresPerNumaNode == 2 &&
+					isFalse(n.AutoCoresPerNumaNode) && isTrue(n.VnumaOnCpuHotaddExposed)
+			}},
+		{"VirtualNuma", types.VirtualMachineConfigSpec{VirtualNuma: &types.VirtualMachineVirtualNuma{CoresPerNumaNode: types.NewInt32(0)}},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				n := c.NumaInfo
+				return n.CoresPerNumaNode == nil && isTrue(n.AutoCoresPerNumaNode) && isTrue(n.VnumaOnCpuHotaddExposed)
+			}},
+		{"NpivWorldWideNameOp", types.VirtualMachineConfigSpec{
+			NpivWorldWideNameOp: string(types.VirtualMachineConfigSpecNpivWwnOpGenerate), NpivDesiredNodeWwns: 2, NpivDesiredPortWwns: 3},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				return len(c.NpivNodeWorldWideName) == 2 && len(c.NpivPortWorldWideName) == 3
+			}},
+		{"NpivWorldWideNameOp", types.VirtualMachineConfigSpec{
+			NpivWorldWideNameOp: string(types.VirtualMachineConfigSpecNpivWwnOpExtend), NpivDesiredNodeWwns: 4, NpivDesiredPortWwns: 3},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				return len(c.NpivNodeWorldWideName) == 4 && len(c.NpivPortWorldWideName) == 3
+			}},
+		{"NpivWorldWideNameOp", types.VirtualMachineConfigSpec{NpivWorldWideNameOp: string(types.VirtualMachineConfigSpecNpivWwnOpRemove)},
+			func(c *types.VirtualMachineConfigInfo) bool {
+				return c.NpivNodeWorldWideName == nil && c.NpivPortWorldWideName == nil
+			}},
+	}
+
+	// Every handler is exercised here or read back by name.
+	covered := map[string]bool{}
+	for _, s := range steps {
+		covered[s.field] = true
+	}
+	spec := reflect.TypeFor[types.VirtualMachineConfigSpec]()
+	info := reflect.TypeFor[types.VirtualMachineConfigInfo]()
+	for _, h := range configSpecHandlers {
+		f, _ := spec.FieldByName(h.field)
+		if g, ok := info.FieldByName(h.field); ok && g.Type == f.Type {
+			continue
+		}
+		if !covered[h.field] {
+			t.Errorf("handler %s has no step", h.field)
+		}
+	}
+
+	Test(func(ctx context.Context, c *vim25.Client) {
+		vm, err := find.NewFinder(c).VirtualMachine(ctx, "DC0_H0_VM0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, s := range steps {
+			task, err := vm.Reconfigure(ctx, s.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := task.Wait(ctx); err != nil {
+				t.Fatalf("step %d (%s): %s", i, s.field, err)
+			}
+			var mvm mo.VirtualMachine
+			if err := vm.Properties(ctx, vm.Reference(), []string{"config"}, &mvm); err != nil {
+				t.Fatal(err)
+			}
+			if !s.check(mvm.Config) {
+				t.Errorf("step %d (%s): unexpected config after %#v", i, s.field, s.spec)
+			}
 		}
 	})
 }
