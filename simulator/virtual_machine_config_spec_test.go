@@ -6,9 +6,12 @@ package simulator
 
 import (
 	"context"
+	"maps"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25"
@@ -381,4 +384,120 @@ func TestReconfigVmConfigSpecHandlers(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestConfigSpecFieldsClassified checks that the simulator classifies each
+// VirtualMachineConfigSpec field exactly once, as copied, handled, applied
+// elsewhere or ignored with a reason, and that each table names a real field.
+func TestConfigSpecFieldsClassified(t *testing.T) {
+	spec := reflect.TypeFor[types.VirtualMachineConfigSpec]()
+
+	classes := map[string][]string{}
+	for _, c := range configSpecCopies {
+		classes[spec.Field(c.src).Name] = append(classes[spec.Field(c.src).Name], "copy")
+	}
+	for _, h := range configSpecHandlers {
+		classes[h.field] = append(classes[h.field], "configSpecHandlers")
+	}
+	for name := range configSpecAppliedBy {
+		classes[name] = append(classes[name], "configSpecAppliedBy")
+	}
+	for name, reason := range configSpecIgnored {
+		classes[name] = append(classes[name], "configSpecIgnored")
+		if reason == "" {
+			t.Errorf("configSpecIgnored[%s] gives no reason", name)
+		}
+	}
+
+	for name := range classes {
+		if f, ok := spec.FieldByName(name); !ok || f.Anonymous {
+			t.Errorf("%s is classified but is not a ConfigSpec field", name)
+		}
+	}
+	for i := range spec.NumField() {
+		f := spec.Field(i)
+		if f.Anonymous {
+			continue
+		}
+		if c := classes[f.Name]; len(c) != 1 {
+			t.Errorf("ConfigSpec.%s is classified %d times %v; classify it exactly once", f.Name, len(c), c)
+		}
+	}
+}
+
+// TestConfigSpecUnclassifiedFieldFails plants a field that is neither applied
+// nor ignored, by dropping it from the registry's ignored table, and checks
+// that CreateVM and ReconfigVM fail naming it, and that the same spec passes
+// while the field is declared ignored.
+func TestConfigSpecUnclassifiedFieldFails(t *testing.T) {
+	const field, prop = "CpuFeatureMask", "configSpec.cpuFeatureMask"
+	planted := types.VirtualMachineConfigSpec{
+		CpuFeatureMask: []types.VirtualMachineCpuIdInfoSpec{{
+			ArrayUpdateSpec: types.ArrayUpdateSpec{Operation: types.ArrayUpdateOperationAdd},
+			Info:            &types.HostCpuIdInfo{Level: 1},
+		}},
+	}
+
+	run := func(t *testing.T, ignored map[string]string, wantFail bool) {
+		m := VPX()
+		if err := m.Create(); err != nil {
+			t.Fatal(err)
+		}
+		m.Map().configSpecIgnored = ignored
+
+		Test(func(ctx context.Context, c *vim25.Client) {
+			finder := find.NewFinder(c)
+			vm, err := finder.VirtualMachine(ctx, "DC0_H0_VM0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool, err := finder.ResourcePool(ctx, "DC0_C0/Resources")
+			if err != nil {
+				t.Fatal(err)
+			}
+			folder, err := finder.DefaultFolder(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			check := func(op string, task *object.Task, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = task.Wait(ctx)
+				if !wantFail {
+					if err != nil {
+						t.Errorf("%s: %s", op, err)
+					}
+					return
+				}
+				var flt *types.InvalidArgument
+				if _, ok := fault.As(err, &flt); !ok || flt.InvalidProperty != prop {
+					t.Errorf("%s: err = %v, want InvalidArgument on %s", op, err, prop)
+				}
+				if err != nil && !strings.Contains(err.Error(), prop) {
+					t.Errorf("%s: message %q does not name %s", op, err.Error(), prop)
+				}
+			}
+
+			task, err := vm.Reconfigure(ctx, planted)
+			check("ReconfigVM", task, err)
+
+			create := planted
+			create.Name = "planted"
+			create.Files = &types.VirtualMachineFileInfo{VmPathName: "[LocalDS_0]"}
+			task, err = folder.CreateVM(ctx, create, pool, nil)
+			check("CreateVM", task, err)
+
+			if _, err := finder.VirtualMachine(ctx, "planted"); wantFail == (err == nil) {
+				t.Errorf("CreateVM: planted VM exists = %t", err == nil)
+			}
+		}, m)
+	}
+
+	unclassified := maps.Clone(configSpecIgnored)
+	delete(unclassified, field)
+	t.Run("unclassified", func(t *testing.T) { run(t, unclassified, true) })
+	t.Run("ignored", func(t *testing.T) { run(t, nil, false) })
 }

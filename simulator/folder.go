@@ -355,6 +355,9 @@ func hostsWithDatastore(ctx *Context, hosts []types.ManagedObjectReference, path
 
 func (c *createVM) Run(task *Task) (types.AnyType, types.BaseMethodFault) {
 	config := &c.req.Config
+	if err := checkConfigSpec(c.ctx, config); err != nil {
+		return nil, err
+	}
 	// escape special characters in vm name
 	if config.Name != escapeSpecialCharacters(config.Name) {
 		deepCopy(c.req.Config, config)

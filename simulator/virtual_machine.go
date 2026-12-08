@@ -738,6 +738,10 @@ func (vm *VirtualMachine) configure(ctx *Context, spec *types.VirtualMachineConf
 		}
 	}()
 
+	if err := checkConfigSpec(ctx, spec); err != nil {
+		return err
+	}
+
 	if err := validateExtensionCompatibilityConstraint(spec.ExtensionCompatibilityConstraint); err != nil {
 		return err
 	}
