@@ -53,6 +53,12 @@ import (
 //     each path of RUN.nestedVolumes, /lib/modules read-only and /dev/fuse,
 //     adapted from kind. Without it the container shares the host's cgroup
 //     namespace.
+//   - guestinfo.userdata: its machine-agent volumeMounts present the disk
+//     attached at each pcidevice's SCSI unit as its content directory,
+//     mounted at the mount point (over a RUN.nestedVolumes anonymous volume
+//     there), with the systemd .mount unit for it; see machineAgentConf. The
+//     container sees only that directory. It is presented after each start
+//     and on each attach or detach.
 //   - RUN.nestedVolumes (default ["/var"]): with RUN.nestedContainers, the
 //     container paths to mount as anonymous volumes, as a JSON array of
 //     absolute paths. An anonymous volume copies the image's content under it
@@ -215,6 +221,12 @@ type simVM struct {
 	// vmwareVirt is RUN.virt=vmware, kept for later starts of the container,
 	// which must find the detect-virt shim it mounts.
 	vmwareVirt bool
+
+	// diskLive is the set the running container presents, which presentDisks keeps current.
+	// sysDir is the host tree presented as the guest's PCI sysfs (see writePCIDevices); it lives
+	// as long as the container.
+	diskLive []diskMount
+	sysDir   string
 }
 
 // createSimulationVM inspects the provided VirtualMachine and creates a simVM binding for it if
@@ -508,6 +520,10 @@ func (svm *simVM) start(ctx *Context) error {
 			return err
 		}
 		svm.updateToolsStatus(ctx, false)
+		if err := svm.presentDisks(ctx); err != nil {
+			log.Printf("%s %s: %s", svm.vm.Name, "disks", err)
+			return err
+		}
 
 		subs, err := svm.subNICs(ctx)
 		if err == nil {
@@ -700,6 +716,7 @@ func (svm *simVM) start(ctx *Context) error {
 		volumes = append(volumes, mounts...)
 	}
 	svm.vmwareVirt = vmwareVirt
+	svm.diskLive = nil
 
 	if mountMachineID {
 		mounts, err := svm.carryBIOSUUID(selectBIOSUUIDCarrier())
@@ -788,6 +805,11 @@ func (svm *simVM) start(ctx *Context) error {
 
 	svm.updateToolsStatus(ctx, false)
 
+	if err = svm.presentDisks(ctx); err != nil {
+		log.Printf("%s %s: %s", svm.vm.Name, "disks", err)
+		return err
+	}
+
 	if err = svm.addSubNICs(nics); err != nil {
 		log.Printf("%s %s: %s", svm.vm.Name, "sub-interfaces", err)
 		return err
@@ -873,6 +895,8 @@ func (svm *simVM) stop(ctx *Context) error {
 
 		return err
 	}
+	// Mounts made in the namespace are gone.
+	svm.diskLive = nil
 
 	ctx.Update(svm.vm, toolsNotRunning)
 
@@ -930,6 +954,7 @@ func (svm *simVM) remove(ctx *Context) error {
 	defer svm.removeGuestRPC()
 	defer svm.removeMachineID()
 	defer svm.removeSysctl()
+	defer svm.removeSysDir()
 
 	err := svm.c.remove(ctx)
 	if err != nil {
