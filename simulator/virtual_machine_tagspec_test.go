@@ -185,3 +185,43 @@ func TestReconfigureVMTagSpecs(t *testing.T) {
 		require.Empty(t, attachedTags, "expected 0 tags after detaching all")
 	})
 }
+
+// TestCreateVMTagSpecs checks that CreateVM attaches the tags its TagSpecs add.
+func TestCreateVMTagSpecs(t *testing.T) {
+	simulator.Test(func(ctx context.Context, c *vim25.Client) {
+		rc := rest.NewClient(c)
+		require.NoError(t, rc.Login(ctx, simulator.DefaultLogin))
+		tagManager := tags.NewManager(rc)
+
+		categoryID, err := tagManager.CreateCategory(ctx, &tags.Category{
+			Name:            "create-category",
+			Cardinality:     "MULTIPLE",
+			AssociableTypes: []string{"VirtualMachine"},
+		})
+		require.NoError(t, err)
+		tagID, err := tagManager.CreateTag(ctx, &tags.Tag{Name: "create-tag", CategoryID: categoryID})
+		require.NoError(t, err)
+
+		finder := find.NewFinder(c)
+		pool, err := finder.ResourcePool(ctx, "DC0_C0/Resources")
+		require.NoError(t, err)
+		folder, err := finder.DefaultFolder(ctx)
+		require.NoError(t, err)
+
+		task, err := folder.CreateVM(ctx, types.VirtualMachineConfigSpec{
+			Name:  "tagged",
+			Files: &types.VirtualMachineFileInfo{VmPathName: "[LocalDS_0]"},
+			TagSpecs: []types.TagSpec{{
+				ArrayUpdateSpec: types.ArrayUpdateSpec{Operation: types.ArrayUpdateOperationAdd},
+				Id:              types.TagId{NameId: &types.TagIdNameId{Tag: "create-tag", Category: "create-category"}},
+			}},
+		}, pool, nil)
+		require.NoError(t, err)
+		info, err := task.WaitForResult(ctx, nil)
+		require.NoError(t, err)
+
+		attached, err := tagManager.ListAttachedTags(ctx, info.Result.(types.ManagedObjectReference))
+		require.NoError(t, err)
+		require.Equal(t, []string{tagID}, attached)
+	})
+}

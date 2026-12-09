@@ -89,6 +89,11 @@ type Registry struct {
 	// See VMRule for details.
 	VMRules VMRules
 
+	// configSpecIgnored, if set, replaces the package's configSpecIgnored
+	// for this registry's ConfigSpec checks, so a test can plant a field that
+	// is neither applied nor ignored.
+	configSpecIgnored map[string]string
+
 	// underlay realises the Model's Topology. It is nil when no topology is loaded.
 	underlay *underlayRuntime
 
