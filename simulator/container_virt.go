@@ -174,3 +174,11 @@ func virtCreateArgs(opts createOptions) []string {
 	}
 	return []string{"--unsetenv", "container"}
 }
+
+// pidsCreateArgs lifts the runtime's per-container process cap. Podman defaults
+// to 2048 pids, and a VM has no such limit: a Supervisor control plane VM
+// reached the cap, after which threads and forks failed with EAGAIN. -1 means
+// unlimited to both podman and docker.
+func pidsCreateArgs() []string {
+	return []string{"--pids-limit=-1"}
+}
