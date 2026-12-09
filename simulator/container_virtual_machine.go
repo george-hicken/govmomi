@@ -49,10 +49,40 @@ import (
 //     an image with systemd as PID 1 needs.
 //   - RUN.nestedContainers (default false): let the container run containers,
 //     for example a Kubernetes node. It adds --privileged, --cgroupns=private,
-//     unconfined seccomp and apparmor, tmpfs at /tmp and /run, a volume at
-//     /var, /lib/modules read-only and /dev/fuse, adapted from kind. Without it
-//     the container shares the host's cgroup namespace.
+//     unconfined seccomp and apparmor, tmpfs at /tmp and /run, a volume for
+//     each path of RUN.nestedVolumes, /lib/modules read-only and /dev/fuse,
+//     adapted from kind. Without it the container shares the host's cgroup
+//     namespace.
+//   - RUN.nestedVolumes (default ["/var"]): with RUN.nestedContainers, the
+//     container paths to mount as anonymous volumes, as a JSON array of
+//     absolute paths. An anonymous volume copies the image's content under it
+//     when the container is created, so a volume over a large path adds that
+//     copy to every start; a path left out stays on the overlay root
+//     filesystem, writable and independent per container. An empty array
+//     mounts none. A value that does not parse leaves the default.
 //   - RUN.vmci (default false): serve GuestRPC to the guest, described below.
+//   - RUN.sysctl (default absent): "emulate=<key>,<key>...", host-global sysctl
+//     keys, such as net.ipv4.tcp_mem, that the guest writes in the container.
+//     Each is seeded with the host's value and its writes read back, without
+//     reaching the host. Namespaced keys, such as net.ipv4.conf.all.arp_ignore,
+//     take real writes in the container's own network namespace, and other
+//     host-global keys fail as the kernel fails them. The container's /proc/sys
+//     is unmasked, and NET_ADMIN is added, which the kernel needs for a namespaced
+//     net.* write. CAP_SYS_ADMIN is added for the overlay that mounts the emulated
+//     values, and the overlay drops it before the image's entrypoint runs, unless
+//     the container is privileged. RUN.sysctl needs RUN.container as a
+//     JSON array, the image present locally, and no "host" network, or power-on
+//     fails. An empty list unmasks /proc/sys and emulates nothing. EmulatedSysctls
+//     reports the seeds and the values read back, as SysctlEmulatedNotApplied.
+//   - RUN.guestIdentityFiles (default absent): "owned". The container owns
+//     /etc/hostname, /etc/hosts and /etc/resolv.conf from its image instead of
+//     the runtime's bind mounts, so the guest can replace them, and its hostname
+//     is set from the VM name, sanitised to a hostname. CAP_SYS_ADMIN is added,
+//     which sethostname needs in the container's UTS namespace, and it widens
+//     the container's privileges beyond that namespace. The container gets no
+//     DNS server (--dns none). Needs podman as the docker CLI, RUN.container
+//     and no "host" network, or power-on fails. Without the key the container
+//     is created as before.
 //   - RUN.port.<port>: publish container port <port> on the host port given as
 //     the value.
 //   - RUN.volume.<label>: add a mount, "source:destination[:options]" as for
@@ -155,6 +185,12 @@ type simVM struct {
 	// in this power-on, which then takes precedence over the container's
 	// observed network settings (spec 95 D-95-31).
 	toolsNicInfo atomic.Bool
+
+	// sysctlDir is the host directory mounted at sysctlOverlayDir when RUN.sysctl
+	// is set, and sysctl holds the seeded emulated keys. Like guestRPCDir, they
+	// live as long as the container.
+	sysctlDir string
+	sysctl    []sysctlValue
 }
 
 // createSimulationVM inspects the provided VirtualMachine and creates a simVM binding for it if
@@ -427,12 +463,15 @@ func (svm *simVM) start(ctx *Context) error {
 	var ports []string
 	var networks []string
 	var extraVolumes []string
+	var sysctl *sysctlPolicy
 	jsonArgs := false
 	mountDMI := true
 	mountMachineID := true
 	privileged := false
 	nestedContainers := false
+	nestedVolumes := []string{"/var"}
 	vmci := false
+	guestIdentity := false
 
 	// The keys are documented on ContainerBackingOptionKey.
 	for _, opt := range svm.vm.Config.ExtraConfig {
@@ -480,8 +519,35 @@ func (svm *simVM) start(ctx *Context) error {
 			continue
 		}
 
+		if val.Key == "RUN.nestedVolumes" {
+			paths, err := parseNestedVolumes(value)
+			if err != nil {
+				log.Printf("%s: RUN.nestedVolumes %q ignored: %s", svm.vm.Name, value, err)
+				continue
+			}
+			nestedVolumes = paths
+			continue
+		}
+
 		if val.Key == "RUN.vmci" {
 			parseBoolOption(value, &vmci)
+			continue
+		}
+
+		if val.Key == "RUN.sysctl" {
+			policy, err := parseSysctl(value)
+			if err != nil {
+				return fmt.Errorf("%s: %w", svm.vm.Name, err)
+			}
+			sysctl = &policy
+			continue
+		}
+
+		if val.Key == "RUN.guestIdentityFiles" {
+			if err := parseGuestIdentity(value); err != nil {
+				return fmt.Errorf("%s: %w", svm.vm.Name, err)
+			}
+			guestIdentity = true
 			continue
 		}
 
@@ -528,7 +594,27 @@ func (svm *simVM) start(ctx *Context) error {
 	// when VMX_GUESTINFO=true.
 	env = append(env, "VMX_GUESTINFO=true")
 
+	if guestIdentity {
+		if err := guestIdentityPreflight(networks); err != nil {
+			return fmt.Errorf("%s: %w", svm.vm.Name, err)
+		}
+	}
+
+	if sysctl != nil {
+		// Without a privileged or nested container, the overlay drops the CAP_SYS_ADMIN it needs.
+		// RUN.guestIdentityFiles keeps it, which sethostname needs.
+		dropSysAdmin := !privileged && !nestedContainers && !guestIdentity
+		argv, err := svm.prepareSysctl(*sysctl, networks, args, jsonArgs, dropSysAdmin)
+		if err != nil {
+			return fmt.Errorf("%s: %w", svm.vm.Name, err)
+		}
+		args = append([]string{args[0]}, argv...)
+	}
+
 	volumes := []string{}
+	if sysctl != nil {
+		volumes = append(volumes, svm.sysctlDir+":"+sysctlOverlayDir+":ro")
+	}
 	if mountDMI {
 		volumes = append(volumes, constructVolumeName(ctx.Map.containerName(svm.vm.Name, svm.vm.uid.String()), "dmi")+":/sys/class/dmi/id")
 	}
@@ -571,24 +657,29 @@ func (svm *simVM) start(ctx *Context) error {
 	if err != nil {
 		svm.removeGuestRPC()
 		svm.removeMachineID()
+		svm.removeSysctl()
 		return err
 	}
 
 	svm.c, err = create(ctx, svm.vm.Name, svm.vm.uid.String(), args[0], args[1:], createOptions{
-		Networks:          networks,
-		NICs:              nics,
-		CapAdd:            capAdd(ctx),
-		Volumes:           volumes,
-		Ports:             ports,
-		Env:               env,
-		Privileged:        privileged,
-		NestedContainers:  nestedContainers,
-		QuoteImageAndArgs: jsonArgs,
-		RecreateIfExists:  true,
+		Networks:           networks,
+		NICs:               nics,
+		CapAdd:             capAdd(ctx),
+		Volumes:            volumes,
+		Ports:              ports,
+		Env:                env,
+		Privileged:         privileged,
+		NestedContainers:   nestedContainers,
+		NestedVolumes:      nestedVolumes,
+		Sysctl:             sysctl != nil,
+		GuestIdentityFiles: guestIdentity,
+		QuoteImageAndArgs:  jsonArgs,
+		RecreateIfExists:   true,
 	})
 	if err != nil {
 		svm.removeGuestRPC()
 		svm.removeMachineID()
+		svm.removeSysctl()
 		return err
 	}
 
@@ -619,7 +710,7 @@ func (svm *simVM) start(ctx *Context) error {
 
 	// Sync network config, retrying a few times to allow the container to get an IP
 	// Container runtimes may take a moment to assign an IP address after start
-	for range 5 {
+	for range ContainerIPAttempts {
 		if err = svm.syncNetworkConfigToVMGuestProperties(ctx, nil, nil); err != nil {
 			log.Printf("%s inspect %s: %s", svm.vm.Name, svm.c.id, err)
 			break
@@ -627,7 +718,7 @@ func (svm *simVM) start(ctx *Context) error {
 		if svm.vm.Guest.IpAddress != "" {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(ContainerIPInterval)
 	}
 
 	callback := func(callbackCtx *Context, out []byte, details *containerDetails, c *container) error {
@@ -751,6 +842,7 @@ func (svm *simVM) remove(ctx *Context) error {
 
 	defer svm.removeGuestRPC()
 	defer svm.removeMachineID()
+	defer svm.removeSysctl()
 
 	err := svm.c.remove(ctx)
 	if err != nil {
@@ -943,6 +1035,24 @@ func hasVolumeDest(extraConfig []types.BaseOptionValue, dest string) bool {
 		}
 	}
 	return false
+}
+
+// parseNestedVolumes parses a RUN.nestedVolumes value: a JSON array of absolute
+// container paths, each of which docker -v can take as an anonymous volume.
+func parseNestedVolumes(value string) ([]string, error) {
+	var paths []string
+	if err := json.Unmarshal([]byte(value), &paths); err != nil {
+		return nil, err
+	}
+	if paths == nil {
+		return nil, fmt.Errorf("not a JSON array")
+	}
+	for _, p := range paths {
+		if !path.IsAbs(p) || path.Clean(p) != p || p == "/" || strings.Contains(p, ":") {
+			return nil, fmt.Errorf("%q is not an absolute container path", p)
+		}
+	}
+	return paths, nil
 }
 
 // parseBoolOption sets *dst from a JSON boolean, leaving it unchanged when
