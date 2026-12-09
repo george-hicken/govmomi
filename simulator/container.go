@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -130,12 +131,14 @@ func sanitizeName(name string) string {
 	return sanitizeNameRx.ReplaceAllString(name, "-")
 }
 
-func constructContainerName(name, uid string) string {
-	return fmt.Sprintf("vcsim-%s-%s", sanitizeName(name), uid)
+// constructContainerName names a VM or host container. The run id keeps names unique across the vcsim
+// instances on a host, so one instance can never address another's container by name.
+func constructContainerName(run, name, uid string) string {
+	return fmt.Sprintf("vcsim-%s-%s-%s", sanitizeName(run), sanitizeName(name), uid)
 }
 
-func constructVolumeName(containerName, uid, volumeName string) string {
-	return constructContainerName(containerName, uid) + "--" + sanitizeName(volumeName)
+func constructVolumeName(containerName, volumeName string) string {
+	return containerName + "--" + sanitizeName(volumeName)
 }
 
 func prefixToMask(prefix int) string {
@@ -393,8 +396,10 @@ func createBridge(bridgeName string, labels ...string) (string, error) {
 // ExtraConfig keys that set it for a VM are documented on
 // ContainerBackingOptionKey.
 type createOptions struct {
-	// Networks are the bridges to connect the container to.
+	// Networks are the bridges to connect the container to, without a MAC.
 	Networks []string
+	// NICs are the container's interfaces in device-key order; see networkArgs.
+	NICs []containerNIC
 	// Volumes are docker -v arguments, "source:destination[:options]".
 	Volumes []string
 	// Ports are docker -p arguments, "hostPort:containerPort".
@@ -407,6 +412,8 @@ type createOptions struct {
 	// NestedContainers adds the flags a container needs to run containers
 	// itself, --privileged among them.
 	NestedContainers bool
+	// CapAdd are capabilities to add, such as NET_RAW for ping.
+	CapAdd []string
 
 	// QuoteImageAndArgs shell-quotes the image and each arg, for a command
 	// given as a JSON array, whose elements may contain shell metacharacters.
@@ -430,13 +437,20 @@ func create(ctx *Context, name string, id string, image string, args []string, o
 		return nil, errors.New("cannot create container backing without an image")
 	}
 
+	if err := ctx.Map.holdRun(); err != nil {
+		return nil, err
+	}
+	if err := sweepContainers(); err != nil {
+		log.Printf("container create: sweep stale containers: %s", err)
+	}
+
 	var c container
-	c.name = constructContainerName(name, id)
+	c.name = ctx.Map.containerName(name, id)
 	c.changes = make(chan struct{})
 
 	if opts.RecreateIfExists {
-		if _, preRmErr := exec.Command("docker", "rm", "-f", c.name).Output(); preRmErr == nil {
-			log.Printf("container create: removed stale container %q before create", c.name)
+		if err := ctx.Map.removeExistingContainer(c.name); err != nil {
+			return nil, err
 		}
 	}
 
@@ -467,14 +481,17 @@ func create(ctx *Context, name string, id string, image string, args []string, o
 		dockerPort = append(dockerPort, "-p", opts.Ports[i])
 	}
 
-	for i := range opts.Networks {
-		dockerNet = append(dockerNet, "--network", opts.Networks[i])
-	}
+	dockerNet = networkArgs(opts.Networks, opts.NICs, runtimeNetwork())
 
-	run := []string{"docker", "create", "--name", c.name}
+	run := []string{"docker", "create", "--name", c.name,
+		"--label", labelRun + "=" + ctx.Map.runID(), "--label", labelPID + "=" + strconv.Itoa(os.Getpid())}
 
 	if opts.Privileged || opts.NestedContainers {
 		run = append(run, "--privileged")
+	}
+
+	for _, c := range opts.CapAdd {
+		run = append(run, "--cap-add", c)
 	}
 
 	if opts.NestedContainers {
@@ -939,4 +956,82 @@ func (w *eventWatcher) stop() {
 		w.stdout = nil
 	}
 	w.process.Kill()
+}
+
+// containerNetwork is what the container runtime can do for a container's
+// primary interface.
+type containerNetwork struct {
+	// rootlessPodman is true under rootless podman, whose default network
+	// cannot take --mac-address.
+	rootlessPodman bool
+	// pasta is true when podman's pasta network mode is installed.
+	pasta bool
+}
+
+var (
+	runtimeNetworkOnce sync.Once
+	runtimeNetworkInfo containerNetwork
+)
+
+// runtimeNetwork reports, once per process, what the docker CLI's runtime can
+// do for a container's primary interface.
+func runtimeNetwork() containerNetwork {
+	runtimeNetworkOnce.Do(func() {
+		// Docker's info has no such fields, so the template fails there.
+		out, err := exec.Command("docker", "info", "--format", "{{.Host.Security.Rootless}}").Output()
+		if err != nil || strings.TrimSpace(string(out)) != "true" {
+			return
+		}
+		runtimeNetworkInfo.rootlessPodman = true
+		out, err = exec.Command("docker", "info", "--format", "{{.Host.Pasta.Executable}}").Output()
+		runtimeNetworkInfo.pasta = err == nil && strings.TrimSpace(string(out)) != ""
+	})
+	return runtimeNetworkInfo
+}
+
+// containerNIC is one interface a container joins: a podman network, the MAC
+// the guest sees on it, and the interface name inside the container.
+type containerNIC struct {
+	// Network is the podman network. Empty means the runtime's default network,
+	// which takes the MAC only as described on networkArgs.
+	Network string
+	// MAC is given to the interface. Empty leaves it to the runtime.
+	MAC string
+	// Name is the interface name inside the container, eth<i>.
+	Name string
+}
+
+// networkArgs returns the docker create arguments that join networks, then
+// nics in the order given, each interface with its MAC and name.
+//
+// A named network's interface takes --network <net>:mac=<MAC>,interface_name=<name>,
+// as does the default bridge of rootful docker or podman with --mac-address.
+// Rootless podman's default network cannot: slirp4netns has no MAC option, and
+// pasta names the interface after the host's and picks a random MAC. So a
+// single NIC on the default network, with no named network, selects pasta with
+// both set. That is podman 5's default rootless network; on podman 4 it
+// replaces slirp4netns.
+func networkArgs(networks []string, nics []containerNIC, rt containerNetwork) []string {
+	var args []string
+	for _, n := range networks {
+		args = append(args, "--network", n)
+	}
+	for _, nic := range nics {
+		switch {
+		case nic.Network != "":
+			spec := nic.Network
+			if nic.MAC != "" {
+				spec += ":mac=" + nic.MAC + ",interface_name=" + nic.Name
+			}
+			args = append(args, "--network", spec)
+		case nic.MAC == "":
+		case len(networks) > 0 || !rt.rootlessPodman:
+			args = append(args, "--mac-address", nic.MAC)
+		case rt.pasta && len(nics) == 1:
+			args = append(args, "--network", "pasta:--ns-ifname,eth0,--ns-mac-addr,"+nic.MAC)
+		default:
+			log.Printf("rootless podman without pasta: the container's primary interface cannot be given MAC %s", nic.MAC)
+		}
+	}
+	return args
 }
