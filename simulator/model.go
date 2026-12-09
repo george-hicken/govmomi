@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
-	"math/rand"
 	"net"
 	"os"
 	"path"
@@ -974,6 +973,8 @@ func (m *Model) Remove() {
 		}
 	}
 	ctx.Map.m.Unlock()
+	// A container whose removal failed still holds a watch; the watcher must not outlive the model.
+	ctx.Map.eventWatch.close()
 
 	// Containers go before routers and networks, which podman will not remove while they are in use.
 	if u := ctx.Map.underlay; u != nil {
@@ -1077,7 +1078,7 @@ func (dc *DelayConfig) delay(method string) {
 		d += md
 	}
 	if dc.DelayJitter > 0 {
-		d += int(rand.NormFloat64() * dc.DelayJitter * float64(d))
+		d += int(normFloat64() * dc.DelayJitter * float64(d))
 	}
 	if d > 0 {
 		//fmt.Printf("Delaying method %s %d ms\n", method, d)
