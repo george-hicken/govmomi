@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +37,13 @@ import (
 //
 //   - RUN.mountdmi (default true): mount the VM's DMI data at /sys/class/dmi/id.
 //     Set false where that mount is refused, as under rootless podman.
+//   - RUN.machineId (default true): mount a file holding config.uuid, the
+//     VM's BIOS UUID, as 32 lowercase hex digits read-only at /etc/machine-id
+//     and /var/lib/dbus/machine-id, except where a RUN.volume targets that
+//     path. A guest that has no DMI data, such as one under rootless podman,
+//     then still identifies itself by its BIOS UUID, as the kubelet does for
+//     its node's systemUUID, and no two VMs share the machine ID baked into
+//     an image.
 //   - RUN.network: the container network to join, such as "podman".
 //   - RUN.privileged (default false): run the container with --privileged, as
 //     an image with systemd as PID 1 needs.
@@ -70,9 +78,16 @@ import (
 //     open-vm-tools vmtoolsd and vmware-rpctool cannot reach vcsim; only the
 //     govmomi toolbox binary can.
 //   - Host-to-guest GuestRPC (TCLO). There are no tools-mediated power
-//     operations or tools heartbeats, and guest.toolsRunningStatus follows the
-//     container's state. Guest operations are served with docker exec, not
-//     through tools.
+//     operations. Guest operations are served with docker exec, not through
+//     tools.
+//
+// With RUN.vmci=true, guest.toolsRunningStatus and the tools version follow
+// what the guest reports over GuestRPC, as they do on a real VM: the govmomi
+// toolbox daemon is running while its connection is open, and vmtoolsd while
+// its TCLO heartbeat continues (see guestTools). The guest also reports its
+// own network identity, which then replaces the container's observed address.
+// Without RUN.vmci there is no tools channel, and guest.toolsRunningStatus
+// follows the container's state.
 //
 // For example, a Kubernetes node that reports its status through guestinfo:
 //
@@ -85,14 +100,20 @@ import (
 const ContainerBackingOptionKey = "RUN.container"
 
 var (
+	// toolsRunning and toolsNotRunning leave the tools version in place, as
+	// vCenter keeps reporting the installed tools of a powered-off VM.
 	toolsRunning = []types.PropertyChange{
 		{Name: "guest.toolsStatus", Val: types.VirtualMachineToolsStatusToolsOk},
 		{Name: "guest.toolsRunningStatus", Val: string(types.VirtualMachineToolsRunningStatusGuestToolsRunning)},
+		{Name: "summary.guest.toolsStatus", Val: types.VirtualMachineToolsStatusToolsOk},
+		{Name: "summary.guest.toolsRunningStatus", Val: string(types.VirtualMachineToolsRunningStatusGuestToolsRunning)},
 	}
 
 	toolsNotRunning = []types.PropertyChange{
 		{Name: "guest.toolsStatus", Val: types.VirtualMachineToolsStatusToolsNotRunning},
 		{Name: "guest.toolsRunningStatus", Val: string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning)},
+		{Name: "summary.guest.toolsStatus", Val: types.VirtualMachineToolsStatusToolsNotRunning},
+		{Name: "summary.guest.toolsRunningStatus", Val: string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning)},
 	}
 )
 
@@ -106,6 +127,16 @@ type simVM struct {
 	// powered on.
 	guestRPCDir string
 	guestRPC    *guestRPCServer
+
+	// machineIDDir is the host directory holding the machine-id file mounted
+	// at machineIDPaths when RUN.machineId is true. Like guestRPCDir it lives
+	// as long as the container.
+	machineIDDir string
+
+	// toolsNicInfo is set while the guest's tools have reported its NIC info
+	// in this power-on, which then takes precedence over the container's
+	// observed network settings (spec 95 D-95-31).
+	toolsNicInfo atomic.Bool
 }
 
 // createSimulationVM inspects the provided VirtualMachine and creates a simVM binding for it if
@@ -130,6 +161,8 @@ func createSimulationVM(vm *VirtualMachine) *simVM {
 
 // syncNetworkConfigToVMGuestProperties applies container network settings to
 // vm.Guest properties and triggers granular property-change notifications.
+// Once the guest has reported its NIC info over GuestRPC, only the power
+// state is applied.
 //
 // out and detail are an optional docker/podman inspect result (e.g.
 // from watchContainer's update loop, which must inspect anyway to detect
@@ -174,6 +207,13 @@ func (svm *simVM) syncNetworkConfigToVMGuestProperties(ctx *Context, out []byte,
 			svm.vm.Runtime.PowerState = types.VirtualMachinePowerStatePoweredOn
 		} else {
 			svm.vm.Runtime.PowerState = types.VirtualMachinePowerStatePoweredOff
+		}
+
+		// The container's network settings are the address observed from
+		// outside the guest, reported only while the guest's own tools have
+		// not reported its NICs (spec 95 D-95-31).
+		if svm.toolsNicInfo.Load() {
+			return
 		}
 
 		svm.vm.Guest.IpAddress = primaryNet.IPAddress
@@ -330,6 +370,11 @@ func (svm *simVM) start(ctx *Context) error {
 	}
 
 	if svm.c != nil && svm.c.id != "" {
+		// config.uuid may have been reconfigured while the VM was off.
+		if err := svm.writeMachineID(); err != nil {
+			return err
+		}
+
 		if err := svm.startGuestRPC(ctx); err != nil {
 			return err
 		}
@@ -339,7 +384,7 @@ func (svm *simVM) start(ctx *Context) error {
 			log.Printf("%s %s: %s", svm.vm.Name, "start", err)
 			svm.stopGuestRPC()
 		} else {
-			ctx.Update(svm.vm, toolsRunning)
+			svm.updateToolsStatus(ctx, false)
 		}
 
 		return err
@@ -352,6 +397,7 @@ func (svm *simVM) start(ctx *Context) error {
 	var extraVolumes []string
 	jsonArgs := false
 	mountDMI := true
+	mountMachineID := true
 	privileged := false
 	nestedContainers := false
 	vmci := false
@@ -377,6 +423,11 @@ func (svm *simVM) start(ctx *Context) error {
 
 		if val.Key == "RUN.mountdmi" {
 			parseBoolOption(value, &mountDMI)
+			continue
+		}
+
+		if val.Key == "RUN.machineId" {
+			parseBoolOption(value, &mountMachineID)
 			continue
 		}
 
@@ -451,9 +502,20 @@ func (svm *simVM) start(ctx *Context) error {
 	}
 	volumes = append(volumes, extraVolumes...)
 
+	if mountMachineID {
+		mounts, err := svm.carryBIOSUUID(selectBIOSUUIDCarrier())
+		if err != nil {
+			return err
+		}
+		volumes = append(volumes, mounts...)
+	} else {
+		log.Printf("%s: BIOS UUID carrier none: RUN.machineId is false", svm.vm.Name)
+	}
+
 	if vmci {
 		dir, err := os.MkdirTemp("", "vcsim-rpc-")
 		if err != nil {
+			svm.removeMachineID()
 			return fmt.Errorf("guestrpc: %w", err)
 		}
 		svm.guestRPCDir = dir
@@ -486,6 +548,7 @@ func (svm *simVM) start(ctx *Context) error {
 	})
 	if err != nil {
 		svm.removeGuestRPC()
+		svm.removeMachineID()
 		return err
 	}
 
@@ -510,7 +573,7 @@ func (svm *simVM) start(ctx *Context) error {
 		return err
 	}
 
-	ctx.Update(svm.vm, toolsRunning)
+	svm.updateToolsStatus(ctx, false)
 
 	svm.vm.logPrintf("%s: %s", args, svm.c.id)
 
@@ -611,7 +674,7 @@ func (svm *simVM) pause(ctx *Context) error {
 		return err
 	}
 
-	ctx.Update(svm.vm, toolsNotRunning)
+	svm.updateToolsStatus(ctx, true)
 
 	return nil
 }
@@ -629,7 +692,13 @@ func (svm *simVM) restart(ctx *Context) error {
 		return err
 	}
 
-	ctx.Update(svm.vm, toolsRunning)
+	if svm.guestRPC != nil {
+		// The guest's tools restart with it, and report again once they
+		// have; until then they are not running.
+		ctx.Update(svm.vm, toolsNotRunning)
+	} else {
+		ctx.Update(svm.vm, toolsRunning)
+	}
 
 	return nil
 }
@@ -641,6 +710,7 @@ func (svm *simVM) remove(ctx *Context) error {
 	}
 
 	defer svm.removeGuestRPC()
+	defer svm.removeMachineID()
 
 	err := svm.c.remove(ctx)
 	if err != nil {
@@ -660,12 +730,27 @@ func (svm *simVM) startGuestRPC(ctx *Context) error {
 	}
 
 	srv := newGuestRPCServer(svm.vm, filepath.Join(svm.guestRPCDir, path.Base(toolbox.UnixSocketPath)))
+	svm.toolsNicInfo.Store(false)
+	srv.reported = &svm.toolsNicInfo
 	if err := srv.start(ctx); err != nil {
 		return err
 	}
 	svm.guestRPC = srv
 
 	return nil
+}
+
+// updateToolsStatus reports the tools status after the container has started
+// or resumed (paused false) or has been paused (paused true). With a GuestRPC
+// channel the status is what the guest's tools have reported, which survives
+// a pause; without one it follows the container.
+func (svm *simVM) updateToolsStatus(ctx *Context, paused bool) {
+	if svm.guestRPC == nil {
+		ctx.Update(svm.vm, toolsStatusChanges(!paused))
+		return
+	}
+	svm.guestRPC.setPaused(paused)
+	ctx.Update(svm.vm, toolsStatusChanges(svm.guestRPC.tools.running()))
 }
 
 // stopGuestRPC stops serving GuestRPC, keeping svm.guestRPCDir for a restart.
@@ -683,6 +768,122 @@ func (svm *simVM) removeGuestRPC() {
 	if svm.guestRPCDir != "" {
 		_ = os.RemoveAll(svm.guestRPCDir)
 		svm.guestRPCDir = ""
+	}
+}
+
+// biosUUIDCarrier is how a container VM's guest is given its BIOS UUID, for
+// RUN.machineId, where it has no DMI data from RUN.mountdmi.
+type biosUUIDCarrier string
+
+// carrierMachineID mounts the BIOS UUID as the guest's machine ID; see
+// createMachineID.
+const carrierMachineID biosUUIDCarrier = "machine-id"
+
+// selectBIOSUUIDCarrier picks the BIOS UUID carrier for this host. Only
+// machine-id is implemented. A DMI carrier, bind-mounting product_uuid and
+// the related files at /sys/class/dmi/id, is to be chosen here on hosts that
+// have /sys/class/dmi/id (spec 95 D-95-32); WSL2 has none.
+func selectBIOSUUIDCarrier() biosUUIDCarrier {
+	return carrierMachineID
+}
+
+// carryBIOSUUID prepares carrier for the VM and returns the mounts that give
+// the guest its BIOS UUID. It logs the carrier, so that one is never chosen
+// silently.
+func (svm *simVM) carryBIOSUUID(carrier biosUUIDCarrier) ([]string, error) {
+	var mounts []string
+	var err error
+
+	switch carrier {
+	case carrierMachineID:
+		mounts, err = svm.createMachineID()
+	default:
+		return nil, fmt.Errorf("unknown BIOS UUID carrier %q", carrier)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if len(mounts) == 0 {
+		log.Printf("%s: BIOS UUID carrier %s: none mounted, RUN.volume targets every path", svm.vm.Name, carrier)
+	} else {
+		log.Printf("%s: BIOS UUID carrier %s: %s", svm.vm.Name, carrier, strings.Join(mounts, " "))
+	}
+
+	return mounts, nil
+}
+
+// machineIDPaths are where vcsim mounts the machine ID for RUN.machineId:
+// systemd's and D-Bus's (machine-id(5)).
+var machineIDPaths = []string{"/etc/machine-id", "/var/lib/dbus/machine-id"}
+
+// createMachineID creates svm.machineIDDir holding the VM's machine ID and
+// returns the read-only mounts of it at each of machineIDPaths that no
+// RUN.volume targets. It returns no mounts, and creates nothing, if every
+// path is taken.
+//
+// A host file is bind-mounted, as for GuestRPC, because a volume cannot be
+// mounted at a file, and the file must be in place before the container
+// starts, since systemd and D-Bus read the machine ID at boot.
+func (svm *simVM) createMachineID() ([]string, error) {
+	var dests []string
+	for _, p := range machineIDPaths {
+		if !hasVolumeDest(svm.vm.Config.ExtraConfig, p) {
+			dests = append(dests, p)
+		}
+	}
+	if len(dests) == 0 {
+		return nil, nil
+	}
+
+	dir, err := os.MkdirTemp("", "vcsim-machine-id-")
+	if err != nil {
+		return nil, fmt.Errorf("machine-id: %w", err)
+	}
+	// MkdirTemp creates the directory 0700, which a container user that is
+	// not the host user, as under rootless podman, could not traverse.
+	if err = os.Chmod(dir, 0755); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("machine-id: %w", err)
+	}
+	svm.machineIDDir = dir
+
+	if err = svm.writeMachineID(); err != nil {
+		svm.removeMachineID()
+		return nil, err
+	}
+
+	file := filepath.Join(dir, "machine-id")
+	mounts := make([]string, len(dests))
+	for i, p := range dests {
+		mounts[i] = file + ":" + p + ":ro"
+	}
+
+	return mounts, nil
+}
+
+// writeMachineID writes the VM's machine ID, its BIOS UUID as machine-id(5)
+// formats it, to the file in svm.machineIDDir, if there is one. The file is
+// rewritten in place, so a mount of it sees the change.
+func (svm *simVM) writeMachineID() error {
+	if svm.machineIDDir == "" {
+		return nil
+	}
+
+	id := svm.biosUUID()
+	data := hex.EncodeToString(id[:]) + "\n"
+	if err := os.WriteFile(filepath.Join(svm.machineIDDir, "machine-id"), []byte(data), 0644); err != nil {
+		return fmt.Errorf("machine-id: %w", err)
+	}
+
+	return nil
+}
+
+// removeMachineID removes svm.machineIDDir.
+func (svm *simVM) removeMachineID() {
+	if svm.machineIDDir != "" {
+		_ = os.RemoveAll(svm.machineIDDir)
+		svm.machineIDDir = ""
 	}
 }
 
