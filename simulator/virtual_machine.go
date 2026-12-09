@@ -315,145 +315,6 @@ func (vm *VirtualMachine) hostInMM(ctx *Context) bool {
 	return ctx.Map.Get(*vm.Runtime.Host).(*HostSystem).Runtime.InMaintenanceMode
 }
 
-func (vm *VirtualMachine) apply(spec *types.VirtualMachineConfigSpec) {
-	if spec.Files == nil {
-		spec.Files = new(types.VirtualMachineFileInfo)
-	}
-
-	apply := []struct {
-		src string
-		dst *string
-	}{
-		{spec.AlternateGuestName, &vm.Config.AlternateGuestName},
-		{spec.Annotation, &vm.Config.Annotation},
-		{spec.Firmware, &vm.Config.Firmware},
-		{spec.InstanceUuid, &vm.Config.InstanceUuid},
-		{spec.LocationId, &vm.Config.LocationId},
-		{spec.NpivWorldWideNameType, &vm.Config.NpivWorldWideNameType},
-		{spec.Name, &vm.Name},
-		{spec.Name, &vm.Config.Name},
-		{spec.Name, &vm.Summary.Config.Name},
-		{spec.GuestId, &vm.Config.GuestId},
-		{spec.GuestId, &vm.Config.GuestFullName},
-		{spec.GuestId, &vm.Summary.Guest.GuestId},
-		{spec.GuestId, &vm.Summary.Config.GuestId},
-		{spec.GuestId, &vm.Summary.Config.GuestFullName},
-		{spec.Uuid, &vm.Config.Uuid},
-		{spec.Uuid, &vm.Summary.Config.Uuid},
-		{spec.InstanceUuid, &vm.Config.InstanceUuid},
-		{spec.InstanceUuid, &vm.Summary.Config.InstanceUuid},
-		{spec.Version, &vm.Config.Version},
-		{spec.Version, &vm.Summary.Config.HwVersion},
-		{spec.Files.VmPathName, &vm.Config.Files.VmPathName},
-		{spec.Files.VmPathName, &vm.Summary.Config.VmPathName},
-		{spec.Files.SnapshotDirectory, &vm.Config.Files.SnapshotDirectory},
-		{spec.Files.SuspendDirectory, &vm.Config.Files.SuspendDirectory},
-		{spec.Files.LogDirectory, &vm.Config.Files.LogDirectory},
-		{spec.FtEncryptionMode, &vm.Config.FtEncryptionMode},
-		{spec.MigrateEncryption, &vm.Config.MigrateEncryption},
-	}
-
-	for _, f := range apply {
-		if f.src != "" {
-			*f.dst = f.src
-		}
-	}
-
-	applyb := []struct {
-		src *bool
-		dst **bool
-	}{
-		{spec.NestedHVEnabled, &vm.Config.NestedHVEnabled},
-		{spec.CpuHotAddEnabled, &vm.Config.CpuHotAddEnabled},
-		{spec.CpuHotRemoveEnabled, &vm.Config.CpuHotRemoveEnabled},
-		{spec.GuestAutoLockEnabled, &vm.Config.GuestAutoLockEnabled},
-		{spec.MemoryHotAddEnabled, &vm.Config.MemoryHotAddEnabled},
-		{spec.MemoryReservationLockedToMax, &vm.Config.MemoryReservationLockedToMax},
-		{spec.MessageBusTunnelEnabled, &vm.Config.MessageBusTunnelEnabled},
-		{spec.NpivTemporaryDisabled, &vm.Config.NpivTemporaryDisabled},
-		{spec.NpivOnNonRdmDisks, &vm.Config.NpivOnNonRdmDisks},
-		{spec.ChangeTrackingEnabled, &vm.Config.ChangeTrackingEnabled},
-	}
-
-	for _, f := range applyb {
-		if f.src != nil {
-			*f.dst = f.src
-		}
-	}
-
-	if spec.Flags != nil {
-		vm.Config.Flags = *spec.Flags
-	}
-
-	if spec.LatencySensitivity != nil {
-		vm.Config.LatencySensitivity = spec.LatencySensitivity
-	}
-
-	if spec.ManagedBy != nil {
-		if spec.ManagedBy.ExtensionKey == "" {
-			spec.ManagedBy = nil
-		}
-		vm.Config.ManagedBy = spec.ManagedBy
-		vm.Summary.Config.ManagedBy = spec.ManagedBy
-	}
-
-	if spec.BootOptions != nil {
-		vm.Config.BootOptions = spec.BootOptions
-	}
-
-	if spec.RepConfig != nil {
-		vm.Config.RepConfig = spec.RepConfig
-	}
-
-	if spec.Tools != nil {
-		vm.Config.Tools = spec.Tools
-	}
-
-	if spec.ConsolePreferences != nil {
-		vm.Config.ConsolePreferences = spec.ConsolePreferences
-	}
-
-	if spec.CpuAffinity != nil {
-		vm.Config.CpuAffinity = spec.CpuAffinity
-	}
-
-	if spec.CpuAllocation != nil {
-		vm.Config.CpuAllocation = spec.CpuAllocation
-	}
-
-	if spec.MemoryAffinity != nil {
-		vm.Config.MemoryAffinity = spec.MemoryAffinity
-	}
-
-	if spec.MemoryAllocation != nil {
-		vm.Config.MemoryAllocation = spec.MemoryAllocation
-	}
-
-	if spec.LatencySensitivity != nil {
-		vm.Config.LatencySensitivity = spec.LatencySensitivity
-	}
-
-	if spec.MemoryMB != 0 {
-		vm.Config.Hardware.MemoryMB = int32(spec.MemoryMB)
-		vm.Summary.Config.MemorySizeMB = vm.Config.Hardware.MemoryMB
-	}
-
-	if spec.NumCPUs != 0 {
-		vm.Config.Hardware.NumCPU = spec.NumCPUs
-		vm.Summary.Config.NumCpu = vm.Config.Hardware.NumCPU
-	}
-
-	if spec.NumCoresPerSocket != nil {
-		vm.Config.Hardware.NumCoresPerSocket = spec.NumCoresPerSocket
-	}
-
-	if spec.GuestId != "" {
-		vm.Guest.GuestFamily = guestFamily(spec.GuestId)
-	}
-
-	vm.Config.Modified = time.Now()
-}
-
 // vAppUpdateKey resolves the key of the vApp property or product an update spec
 // targets. An add or edit carries it in Info; a remove leaves Info nil and names
 // the element in RemoveKey instead.
@@ -858,12 +719,35 @@ func validateGuestID(id string) types.BaseMethodFault {
 	return &types.InvalidArgument{InvalidProperty: "configSpec.guestId"}
 }
 
+// validateExtensionCompatibilityConstraint rejects a constraint whose type or
+// kind is not one this release defines, as create and reconfigure do.
+func validateExtensionCompatibilityConstraint(set *types.VirtualMachineExtensionCompatibilityConstraintSet) types.BaseMethodFault {
+	if set == nil {
+		return nil
+	}
+	for _, c := range set.Constraint {
+		if !slices.Contains(types.VirtualMachineExtensionCompatibilityConstraintType("").Strings(), c.ConstraintType) ||
+			!slices.Contains(types.VirtualMachineExtensionCompatibilityConstraintKind("").Strings(), c.ConstraintKind) {
+			return &types.InvalidArgument{InvalidProperty: "configSpec.extensionCompatibilityConstraint"}
+		}
+	}
+	return nil
+}
+
 func (vm *VirtualMachine) configure(ctx *Context, spec *types.VirtualMachineConfigSpec) (result types.BaseMethodFault) {
 	defer func() {
 		if result == nil {
 			vm.updateLastModifiedAndChangeVersion(ctx)
 		}
 	}()
+
+	if err := checkConfigSpec(ctx, spec); err != nil {
+		return err
+	}
+
+	if err := validateExtensionCompatibilityConstraint(spec.ExtensionCompatibilityConstraint); err != nil {
+		return err
+	}
 
 	vm.apply(spec)
 
@@ -891,7 +775,9 @@ func (vm *VirtualMachine) configure(ctx *Context, spec *types.VirtualMachineConf
 		}
 	}
 
-	if spec.VAppConfig != nil {
+	if isTrue(spec.VAppConfigRemoved) {
+		vm.Config.VAppConfig = nil
+	} else if spec.VAppConfig != nil {
 		if err := vm.updateVAppProperty(spec.VAppConfig.GetVmConfigSpec()); err != nil {
 			return err
 		}
@@ -1438,6 +1324,10 @@ func (vm *VirtualMachine) logPrintf(format string, v ...any) {
 }
 
 func (vm *VirtualMachine) create(ctx *Context, spec *types.VirtualMachineConfigSpec, register bool) types.BaseMethodFault {
+	if err := validateExtensionCompatibilityConstraint(spec.ExtensionCompatibilityConstraint); err != nil {
+		return err
+	}
+
 	vm.apply(spec)
 
 	if spec.Version != "" {
@@ -1506,6 +1396,10 @@ func (vm *VirtualMachine) create(ctx *Context, spec *types.VirtualMachineConfigS
 	}
 
 	if err := vm.applyExtraConfig(ctx, applied); err != nil {
+		return err
+	}
+
+	if err := vm.updateTagSpec(ctx, spec.TagSpecs); err != nil {
 		return err
 	}
 
